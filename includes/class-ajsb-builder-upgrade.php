@@ -135,8 +135,9 @@ class Ajsb_Builder_Upgrade {
 	}
 
 	/**
-	 * Rename the old builder names inside saved content: builder data,
-	 * post content (revisions included) and the settings and theme mods.
+	 * Rename the old builder names inside the plugin's own data: builder
+	 * meta, the content of builder posts and templates (revisions included)
+	 * and its settings. Theme settings and other posts are not touched.
 	 */
 	private static function rename_css_names() {
 		global $wpdb;
@@ -157,13 +158,27 @@ class Ajsb_Builder_Upgrade {
 			}
 		}
 
+		// Only posts built with the builder, its templates, and their revisions.
 		$last = 0;
 		do {
 			$posts = $wpdb->get_results(
 				$wpdb->prepare(
-					"SELECT ID, post_content FROM {$wpdb->posts} WHERE ID > %d AND post_content LIKE %s ORDER BY ID LIMIT 200",
+					"SELECT p.ID, p.post_content FROM {$wpdb->posts} p
+					WHERE p.ID > %d AND p.post_content LIKE %s AND (
+						p.post_type = %s
+						OR EXISTS ( SELECT 1 FROM {$wpdb->postmeta} m WHERE m.post_id = p.ID AND m.meta_key = %s )
+						OR ( p.post_type = 'revision' AND (
+							EXISTS ( SELECT 1 FROM {$wpdb->postmeta} pm WHERE pm.post_id = p.post_parent AND pm.meta_key = %s )
+							OR EXISTS ( SELECT 1 FROM {$wpdb->posts} t WHERE t.ID = p.post_parent AND t.post_type = %s )
+						) )
+					)
+					ORDER BY p.ID LIMIT 200",
 					$last,
-					'%' . $wpdb->esc_like( 'ajs' ) . '%'
+					'%' . $wpdb->esc_like( 'ajs' ) . '%',
+					Ajsb_Builder_Templates::POST_TYPE,
+					AJSB_BUILDER_META,
+					AJSB_BUILDER_META,
+					Ajsb_Builder_Templates::POST_TYPE
 				)
 			);
 			foreach ( $posts as $post ) {
@@ -174,18 +189,33 @@ class Ajsb_Builder_Upgrade {
 				}
 			}
 		} while ( count( $posts ) === 200 );
+
+		// The plugin's own shortcode can be used in any post.
+		$wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->posts} SET post_content = REPLACE( post_content, %s, %s ) WHERE post_content LIKE %s",
+				'[ajsbu_wishlist',
+				'[ajsb_builder_wishlist',
+				'%' . $wpdb->esc_like( '[ajsbu_wishlist' ) . '%'
+			)
+		);
 		// phpcs:enable
 
 		wp_cache_flush();
 
-		$options = array_unique( array( Ajsb_Builder_Settings::OPTION, 'theme_mods_' . get_stylesheet(), 'theme_mods_' . get_template() ) );
-		foreach ( $options as $option ) {
-			$value = get_option( $option );
-			if ( false !== $value ) {
-				$new = self::convert_value( $value );
-				if ( $new !== $value ) {
-					update_option( $option, $new );
+		// Of the plugin's settings, only the style values can hold builder names.
+		$settings = get_option( Ajsb_Builder_Settings::OPTION );
+		if ( is_array( $settings ) ) {
+			$new = $settings;
+			foreach ( $settings as $key => $value ) {
+				if ( 0 === strpos( (string) $key, 'style_' ) ) {
+					$new[ $key ] = 'style_presets' === $key && is_array( $value )
+						? array_map( array( __CLASS__, 'convert_value' ), $value )
+						: self::convert_value( $value );
 				}
+			}
+			if ( $new !== $settings ) {
+				update_option( Ajsb_Builder_Settings::OPTION, $new );
 			}
 		}
 
@@ -213,39 +243,73 @@ class Ajsb_Builder_Upgrade {
 	}
 
 	/**
-	 * Rename the 1.14 code names and the old "ajs-" CSS names in a string.
-	 * Names of the same shape that belong to themes or other plugins
+	 * Rename the builder's old names in a string. URLs are never changed, and
+	 * names of the same shape that belong to themes or other plugins
 	 * (ajs-canvas, ajs-slider, ...) are left alone.
 	 *
-	 * @param string $text Text.
+	 * @param string $text Text, HTML or JSON.
 	 * @return string
 	 */
 	private static function convert_string( $text ) {
 		if ( false === strpos( $text, 'ajs' ) ) {
 			return $text;
 		}
-		$text = str_replace( 'ajsbu/v1', 'ajsb-builder/v1', $text );
-		$text = (string) preg_replace( '/(?<![A-Za-z0-9_])' . self::POST_TYPE_1_14 . '(?![A-Za-z0-9_])/', Ajsb_Builder_Templates::POST_TYPE, $text );
-		$text = str_replace(
-			array( 'ajs-builder', 'ajsbu_', 'Ajsbu_', 'AJSBU_', 'ajsbu-', '--ajs-' ),
-			array( 'ajsb-builder', 'ajsb_builder_', 'Ajsb_Builder_', 'AJSB_BUILDER_', 'ajsb-builder-', '--ajsb-' ),
-			$text
-		);
-		$text = (string) preg_replace_callback(
-			'/(?<![A-Za-z0-9_-])(?:data-)?ajs-[A-Za-z0-9_-]*/',
-			function ( $m ) {
-				return self::is_builder_css_name( $m[0] ) ? (string) preg_replace( '/^(data-)?ajs-/', '$1ajsb-', $m[0] ) : $m[0];
-			},
-			$text
-		);
+		// Absolute, protocol-relative and quoted root-relative URLs, also with
+		// the slashes escaped as in JSON. A #fragment is not part of the match.
+		$url   = '~((?:(?:https?:)?(?:\\\\?/){2}|(?<=["\'(])\\\\?/)(?:\\\\/|(?!&quot;|&\#0?39;)[^\s"\'<>()\\\\\#])++)~i';
+		$parts = preg_split( $url, $text, -1, PREG_SPLIT_DELIM_CAPTURE );
+		if ( ! is_array( $parts ) ) {
+			return $text;
+		}
+		foreach ( $parts as $i => $part ) {
+			// Odd entries are the URLs.
+			if ( 0 === $i % 2 ) {
+				$parts[ $i ] = self::convert_names( $part );
+			}
+		}
+		return implode( '', $parts );
+	}
+
+	/**
+	 * Rename the builder's old names in text without URLs.
+	 *
+	 * @param string $text Text.
+	 * @return string The text, unchanged when it cannot be processed.
+	 */
+	private static function convert_names( $text ) {
 		$names = self::css_names();
-		return (string) preg_replace_callback(
-			'/(?<![A-Za-z0-9_])__ajs[A-Z][A-Za-z0-9]*/',
-			function ( $m ) use ( $names ) {
-				return isset( $names[ $m[0] ] ) ? '__ajsb' . substr( $m[0], 5 ) : $m[0];
-			},
+		// A name starts outside words and paths, or after \n, \r or \t in JSON.
+		$start = '(?:(?<![A-Za-z0-9_\/-])|(?<=\\\\[nrt]))';
+		$new   = preg_replace(
+			array(
+				'/' . $start . self::POST_TYPE_1_14 . '(?![A-Za-z0-9_])/',
+				'/(?:(?<![A-Za-z0-9\/])|(?<=\\\\[nrt]))' . self::PREFIX_1_14 . '(?=[a-z0-9])/',
+				'/' . $start . 'ajsbu-(?=[a-z])/',
+				'/' . $start . 'ajs-builder-(?=(?:content|template|editing)(?![A-Za-z0-9_-]))/',
+				'/' . $start . '--ajs-(?=[a-z])/',
+			),
+			array( Ajsb_Builder_Templates::POST_TYPE, 'ajsb_builder_', 'ajsb-builder-', 'ajsb-builder-', '--ajsb-' ),
 			$text
 		);
+		if ( is_string( $new ) ) {
+			$new = preg_replace_callback(
+				'/' . $start . '(?:data-)?ajs-[A-Za-z0-9_-]*/',
+				function ( $m ) {
+					return self::is_builder_css_name( $m[0] ) ? (string) preg_replace( '/^(data-)?ajs-/', '$1ajsb-', $m[0] ) : $m[0];
+				},
+				$new
+			);
+		}
+		if ( is_string( $new ) ) {
+			$new = preg_replace_callback(
+				'/(?<![A-Za-z0-9_])__ajs[A-Z][A-Za-z0-9]*/',
+				function ( $m ) use ( $names ) {
+					return isset( $names[ $m[0] ] ) ? '__ajsb' . substr( $m[0], 5 ) : $m[0];
+				},
+				$new
+			);
+		}
+		return is_string( $new ) ? $new : $text;
 	}
 
 	/**

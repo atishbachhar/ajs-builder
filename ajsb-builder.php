@@ -1,7 +1,7 @@
 <?php
 /**
  * Plugin Name:       AJSB Builder
- * Plugin URI:        https://github.com/atishbachhar/ajsb-builder/
+ * Plugin URI:        https://github.com/atishbachhar/ajs-builder/
  * Author URI: https://atish.co.in
  * Description:       A lightweight, dependency-free Elementor-style visual page builder. Drag & drop sections, columns and modules (heading, text, image, logo, navigation, search, cart, my account, compare, button, social icons, image slider, icon box, icon list, gallery, tabs, accordion, counter, Google Map, Posts, Loop Carousel, Author Box, WooCommerce product tabs, product slider and more) and design pages visually with per-device visibility controls. Includes global colors, typography, buttons and design presets, six responsive starter header/footer templates plus JSON template export and import.
  * Version:           1.15.0
